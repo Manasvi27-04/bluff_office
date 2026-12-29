@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bluff Office</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#24305e">
+<style>
+  body { max-width: 30rem; margin: auto; padding: 1rem; font-family: system-ui, sans-serif; background: #24305e; color: white; }
+  input, button { box-sizing: border-box; width: 100%; padding: .8rem; margin: .3rem 0; font-size: 1rem; border: 0; border-radius: 6px; }
+  button { background: #ffd23f; color: black; font-weight: bold; }
+  button:disabled { opacity: .4; }
+</style>
+<h1>Bluff Office</h1>
+<input id="name" placeholder="Your name" maxlength="20">
+<input id="team" placeholder="Team name" maxlength="20">
+<input id="code" placeholder="Room code" maxlength="6">
+<button id="join">Join</button>
+<ul id="list"></ul>
+<button id="start">Start / Next</button>
+<div id="game"></div>
+<p id="msg"></p>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+  const socket = io();
+  const $ = id => document.getElementById(id);
+  const game = $('game');
+
+  $('join').onclick = () => socket.emit('join', { name: $('name').value, team: $('team').value, code: $('code').value });
+  $('start').onclick = () => socket.emit('start');
+
+  function addButton(label, action) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = action;
+    game.appendChild(b);
+    return b;
+  }
+
+  function fill(list, items) {
+    items.forEach(text => {
+      const li = document.createElement('li');
+      li.textContent = text;
+      list.appendChild(li);
+    });
+  }
+
+  socket.on('players', players => {
+    $('list').innerHTML = '';
+    fill($('list'), players);
+  });
+
+  socket.on('question', q => {
+    $('msg').textContent = '';
+    game.innerHTML = '<h2></h2><input id="bluff" placeholder="Tumhara jawab" maxlength="60" autocomplete="off">';
+    game.querySelector('h2').textContent = q;
+    addButton('Send', () => socket.emit('bluff', $('bluff').value));
+  });
+
+  socket.on('options', options => {
+    $('msg').textContent = '';
+    game.innerHTML = '<h2>Vote karo: sahi ya sabse funny!</h2>';
+    options.forEach(o => {
+      addButton(o.text, () => socket.emit('vote', o.text)).disabled = o.mine;
+    });
+  });
+
+  socket.on('reveal', r => {
+    $('msg').textContent = r.last ? 'Game over! Next dabao to play again.' : '';
+    game.innerHTML = '<h2></h2><ul></ul>';
+    game.querySelector('h2').textContent = r.answer ? 'Real answer: ' + r.answer : 'Masti round!';
+    fill(game.querySelector('ul'), r.results);
+  });
+
+  socket.on('message', text => ($('msg').textContent = text));
+</script>
