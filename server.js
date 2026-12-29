@@ -7,6 +7,8 @@ app.use(express.static('public'));
 
 const rooms = {};
 const ROUNDS = 10;
+const BLUFF_TIME = 90000; // 90 sec mein jawab
+const VOTE_TIME = 60000; // 60 sec mein vote
 
 // har category se ek sawaal aayega. null = masti round
 const categories = [
@@ -89,17 +91,31 @@ const teamsOf = room => [...new Set(Object.values(room.players).map(p => p.team)
 function sendPlayers(code) {
   const room = rooms[code];
   const teams = teamsOf(room);
-  const list = teams.length > 1
-    ? teams.map(t => 'Team ' + t + ': ' + (room.teamScores[t] || 0))
-    : Object.values(room.players).map(p => p.name + ': ' + p.score);
+  const board = teams.length > 1
+    ? teams.map(t => ({ name: 'Team ' + t, score: room.teamScores[t] || 0 }))
+    : Object.values(room.players).map(p => ({ name: p.name, score: p.score }));
+  board.sort((a, b) => b.score - a.score); // leader sabse upar
+  const list = board.map(x => x.name + ': ' + x.score);
+  if (room.phase === 'reveal' && room.round === ROUNDS - 1 && board.length) {
+    const winners = board.filter(x => x.score === board[0].score).map(x => x.name);
+    list.unshift('🏆 Winner: ' + winners.join(', '));
+  }
   io.to(code).emit('players', list);
 }
 
-function checkBluffs(code) {
+// koi jawab na de toh bhi game aage badhe
+function startTimer(code, ms, next) {
+  const room = rooms[code];
+  clearTimeout(room.timer);
+  room.timer = setTimeout(() => next(code, true), ms);
+}
+
+function checkBluffs(code, timeUp) {
   const room = rooms[code];
   const ids = Object.keys(room.players);
-  if (room.phase !== 'bluff' || !ids.every(id => room.bluffs[id])) return;
+  if (room.phase !== 'bluff' || (!timeUp && !ids.every(id => room.bluffs[id]))) return;
   room.phase = 'vote';
+  startTimer(code, VOTE_TIME, checkVotes);
   const answer = room.qs[room.round][1];
   const teams = teamsOf(room);
   room.source = {};
@@ -108,7 +124,7 @@ function checkBluffs(code) {
     // ring: pichhli team ke jawab milte hain
     const source = teams[(i - 1 + teams.length) % teams.length];
     room.source[team] = source;
-    let fakes = [...new Set(ids.filter(id => room.players[id].team === source).map(id => room.bluffs[id]))];
+    let fakes = [...new Set(ids.filter(id => room.players[id].team === source).map(id => room.bluffs[id]).filter(Boolean))];
     if (teams.length > 1) fakes = mix(fakes).slice(0, 3);
     room.options[team] = [...new Set([...fakes, answer])].filter(Boolean).sort();
   });
@@ -118,14 +134,16 @@ function checkBluffs(code) {
   });
 }
 
-function checkVotes(code) {
+function checkVotes(code, timeUp) {
   const room = rooms[code];
   const ids = Object.keys(room.players);
-  if (room.phase !== 'vote' || !ids.every(id => room.votes[id])) return;
+  if (room.phase !== 'vote' || (!timeUp && !ids.every(id => room.votes[id]))) return;
   room.phase = 'reveal';
+  clearTimeout(room.timer);
   const answer = room.qs[room.round][1];
   ids.forEach(voter => {
     const choice = room.votes[voter];
+    if (!choice) return; // vote nahi diya
     const team = room.players[voter].team;
     const source = room.source[team];
     const size = ids.filter(id => room.players[id].team === team).length;
@@ -143,7 +161,7 @@ function checkVotes(code) {
   const results = ids.map(id => {
     const text = room.bluffs[id];
     const votes = Object.values(room.votes).filter(v => v === text).length;
-    return room.players[id].name + ': ' + text + ' (' + votes + ' vote)';
+    return room.players[id].name + ': ' + (text || '-') + ' (' + votes + ' vote)';
   });
   sendPlayers(code);
   io.to(code).emit('reveal', { answer, results, last: room.round === ROUNDS - 1 });
@@ -153,14 +171,15 @@ io.on('connection', socket => {
   let room, code;
 
   socket.on('join', data => {
-    if (room || !data.name || !data.code) return;
-    const old = rooms[data.code];
+    if (room || !data || !data.name || !data.code) return;
+    const key = String(data.code).trim().toUpperCase(); // abc aur ABC same room
+    const old = rooms[key];
     if (old && (old.phase === 'bluff' || old.phase === 'vote'))
       return socket.emit('message', 'Round chal raha hai, thodi der mein join karo.');
-    code = data.code;
+    code = key;
     if (!old) rooms[code] = { players: {}, bluffs: {}, votes: {}, teamScores: {}, round: -1, phase: 'lobby' };
     room = rooms[code];
-    const team = (data.team || '').trim().toLowerCase() || 'office';
+    const team = String(data.team || '').trim().toLowerCase() || 'office';
     room.players[socket.id] = { name: data.name, team, score: 0 };
     socket.join(code);
     socket.emit('message', 'Joined!');
@@ -181,11 +200,12 @@ io.on('connection', socket => {
     room.votes = {};
     room.phase = 'bluff';
     io.to(code).emit('question', room.qs[room.round][0]);
+    startTimer(code, BLUFF_TIME, checkBluffs);
   });
 
   socket.on('bluff', text => {
     if (!room || room.phase !== 'bluff') return;
-    const bluff = text.trim().toLowerCase();
+    const bluff = String(text || '').trim().toLowerCase();
     if (!bluff) return socket.emit('message', 'Kuch likho.');
     if (bluff === room.qs[room.round][1]) return socket.emit('message', 'Yeh sahi answer hai! Fake likho.');
     room.bluffs[socket.id] = bluff;
@@ -207,7 +227,10 @@ io.on('connection', socket => {
     delete room.players[socket.id];
     delete room.bluffs[socket.id];
     delete room.votes[socket.id];
-    if (!Object.keys(room.players).length) return delete rooms[code];
+    if (!Object.keys(room.players).length) {
+      clearTimeout(room.timer);
+      return delete rooms[code];
+    }
     sendPlayers(code);
     checkBluffs(code);
     checkVotes(code);
